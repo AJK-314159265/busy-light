@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 import webbrowser
+import win32api
 from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from typing import Optional, TypedDict, cast
@@ -27,7 +28,7 @@ import serial  # pip install pyserial
 # -----------------------------------------------------------------------------
 # App / config paths
 # -----------------------------------------------------------------------------
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 APP_NAME = "CalendarBusyLight"
 CONFIG_BASENAME = "calendar_busy_light_config.json"
 
@@ -260,6 +261,17 @@ def get_status_color_from_config(status: str, config: dict):
     status = (status or "unknown").lower()
     rgb = colors.get(status, colors.get("unknown", [0, 0, 0]))
     return clamp_rgb(rgb)
+
+def format_outlook_date(dt: datetime) -> str:
+    """Format a datetime using Windows regional settings."""
+    locale = 0x0400
+    date_flags = 0x0001
+    time_flags = 0x0002
+
+    date_part = win32api.GetDateFormat(locale, date_flags, dt)
+    time_part = win32api.GetTimeFormat(locale, time_flags, dt)
+
+    return f"{date_part} {time_part}"
 
 # -----------------------------------------------------------------------------
 # Quick Override helpers
@@ -655,15 +667,15 @@ def get_calendar_info(config: dict) -> tuple[str, Optional[Meeting], Optional[Me
         calendar = ns.GetDefaultFolder(9)  # Calendar
 
         items = calendar.Items
-        items.IncludeRecurrences = True
         items.Sort("[Start]")
+        items.IncludeRecurrences = True
 
         now = datetime.now()
         now_naive = now.replace(tzinfo=None)
         begin = now_naive - timedelta(minutes=past_grace)
         end = now_naive + timedelta(minutes=upcoming_minutes)
-        begin_str = begin.strftime("%d/%m/%Y %H:%M")
-        end_str = end.strftime("%d/%m/%Y %H:%M")
+        begin_str = format_outlook_date(begin)
+        end_str = format_outlook_date(end)
 
         restricted_items = items.Restrict(
             f"[Start] <= '{end_str}' AND [End] >= '{begin_str}'"
@@ -741,8 +753,8 @@ def get_calendar_info(config: dict) -> tuple[str, Optional[Meeting], Optional[Me
         items2.Sort("[Start]")
 
         search_end = now_naive + timedelta(hours=LOOKAHEAD_HOURS)
-        now_str = now_naive.strftime("%d/%m/%Y %H:%M")
-        search_end_str = search_end.strftime("%d/%m/%Y %H:%M")
+        now_str = format_outlook_date(now_naive)
+        search_end_str = format_outlook_date(search_end)
         future_items = items2.Restrict(
             f"[Start] >= '{now_str}' AND [Start] <= '{search_end_str}'"
         )
