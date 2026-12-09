@@ -267,6 +267,32 @@ def hex_to_rgb(hex_str, fallback=(0, 0, 0)):
         pass
     return fallback
 
+def blend_rgb(background, foreground, opacity: float) -> tuple[int, int, int]:
+    """Blend two RGB colors with a clamped foreground opacity."""
+    alpha = max(0.0, min(1.0, opacity))
+    return tuple(round(bg + (fg - bg) * alpha) for bg, fg in zip(background, foreground))
+
+
+def readable_status_rgb(rgb, background) -> tuple[int, int, int]:
+    """Keep status-colored text legible against light and dark themes."""
+    def luminance(color):
+        values = [channel / 255 for channel in color]
+        linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in values]
+        return sum(v * w for v, w in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+    bg_lum = luminance(background)
+    black_ratio = (bg_lum + 0.05) / 0.05
+    white_ratio = 1.05 / (bg_lum + 0.05)
+    neutral = (0, 0, 0) if black_ratio >= white_ratio else (255, 255, 255)
+    base = rgb if any(rgb) else (100, 100, 100)
+    for step in range(21):
+        candidate = blend_rgb(base, neutral, step / 20)
+        fg_lum = luminance(candidate)
+        if (max(bg_lum, fg_lum) + 0.05) / (min(bg_lum, fg_lum) + 0.05) >= 4.5:
+            return candidate
+    return neutral
+
+
 def get_status_color_from_config(status: str, config: dict):
     colors = config.get("colors", DEFAULT_COLORS)
     status = (status or "unknown").lower()
@@ -1047,7 +1073,7 @@ def run():
     apply_windows_taskbar_id("com.mycalendarbusylight")
     root = tk.Tk()
     root.title(f"Calendar Busy Light — {__version__}")
-    root.minsize(630, 510)
+    root.minsize(630, 600)
     if config.get("remember_window_geometry") and config.get("window_geometry"):
         try:
             root.geometry(config["window_geometry"])
@@ -1094,7 +1120,7 @@ def run():
     mode_var = tk.StringVar(value="auto") # status selection from Outlook
     manual_status_var = tk.StringVar(value="free")  # manual status selection
 
-    status_text = tk.StringVar(value="Status: unknown")
+    status_text = tk.StringVar(value="Waiting for Outlook calendar…")
     status_big_text = tk.StringVar(value="UNKNOWN")
     serial_status_text = tk.StringVar(
         value="Serial: simulation mode" if config.get("simulate", False) else "Serial: disconnected"
@@ -1114,7 +1140,6 @@ def run():
     start_minimized_var = tk.BooleanVar(value=bool(config.get("start_minimized", False)))
     close_to_tray_var = tk.BooleanVar(value=bool(config.get("close_to_tray", True)))
     remember_geometry_var = tk.BooleanVar(value=bool(config.get("remember_window_geometry", True)))
-    serial_port_var = tk.StringVar(value=config.get("serial_port", "COM26"))
     baudrate_var = tk.IntVar(value=int(config.get("baudrate", 115200)))
     simulate_var = tk.BooleanVar(value=bool(config.get("simulate", False)))
     serial_retry_var = tk.IntVar(value=int(config.get("serial_retry_seconds", 5)))
@@ -1162,7 +1187,7 @@ def run():
     settings_tabs = ttk.Notebook(settings_outer)
     settings_tabs.pack(fill="both", expand=True, padx=8, pady=8)
     categories = {}
-    for category in ("General", "Calendar", "Working hours", "Appearance", "Hardware", "Advanced", "Diagnostics"):
+    for category in ("General", "Calendar", "Working hours", "Appearance", "Advanced", "Diagnostics"):
         _, categories[category] = make_scrolled_tab(settings_tabs, category)
     notebook.add(about_tab, text="About / Licenses")
 
@@ -1171,19 +1196,56 @@ def run():
     header.pack(fill="x")
     ttk.Label(header, text="Calendar Busy Light", font=("Segoe UI", 14, "bold")).pack(side="left")
     ttk.Label(header, text=f"v{__version__}").pack(side="right")
-    status_panel = ttk.Frame(control_tab, padding=8)
+    # Centered status display with a soft halo that follows the LED fade.
+    status_panel = ttk.Frame(control_tab, padding=(8, 4, 8, 4))
     status_panel.pack(fill="x")
-    preview_canvas = tk.Canvas(status_panel, width=100, height=100, highlightthickness=0)
-    preview_canvas.pack(side="left", padx=(4, 16))
-    preview_circle = preview_canvas.create_oval(9, 9, 91, 91, fill="black", outline="#888", width=2)
-    status_details = ttk.Frame(status_panel)
-    status_details.pack(side="left", fill="x", expand=True)
-    big_label = tk.Label(status_details, textvariable=status_big_text, font=("Segoe UI", 20, "bold"))
-    big_label.pack(anchor="w")
-    ttk.Label(status_details, textvariable=status_text).pack(anchor="w")
-    ttk.Label(status_details, textvariable=countdown_text, font=("Segoe UI", 11)).pack(anchor="w")
-    progress_bar = ttk.Progressbar(status_details, orient="horizontal", mode="determinate", maximum=100)
-    progress_bar.pack(fill="x", pady=(6, 0))
+    style = ttk.Style(root)
+    panel_bg = style.lookup("TFrame", "background") or root.cget("background")
+    panel_rgb = tuple(round(channel / 257) for channel in root.winfo_rgb(panel_bg))
+    preview_canvas = tk.Canvas(status_panel, width=160, height=160,
+                               background=panel_bg, highlightthickness=0, borderwidth=0)
+    preview_canvas.pack(pady=(0, 3))
+    preview_rings = []
+    for radius in range(78, 48, -1):
+        item = preview_canvas.create_oval(80 - radius, 80 - radius,
+                                          80 + radius, 80 + radius,
+                                          fill=panel_bg, outline="")
+        preview_rings.append((radius, item))
+    preview_circle = preview_canvas.create_oval(31, 31, 129, 129,
+                                                fill=panel_bg, outline="")
+    last_preview = None
+
+    def update_status_indicator(rgb, status):
+        """Draw a soft radial halo around the current, faded LED color."""
+        nonlocal last_preview
+        key = (tuple(rgb), status)
+        if key == last_preview:
+            return
+        last_preview = key
+        lit = any(rgb)
+        for radius, item in preview_rings:
+            # The halo fades smoothly into the native Tk theme background.
+            opacity = 0.22 * ((78 - radius) / 29) ** 1.6 if lit else 0.0
+            preview_canvas.itemconfigure(item, fill=rgb_to_hex(blend_rgb(panel_rgb, rgb, opacity)))
+        if lit:
+            core = rgb
+        elif status == "upcoming_busy":
+            core = blend_rgb(panel_rgb, (110, 110, 110), 0.15)
+        else:
+            core = blend_rgb(panel_rgb, (90, 90, 90), 0.65)
+        preview_canvas.itemconfigure(preview_circle, fill=rgb_to_hex(core))
+
+    big_label = ttk.Label(status_panel, textvariable=status_big_text,
+                          font=("Segoe UI", 21, "bold"), anchor="center")
+    big_label.pack(pady=(1, 3))
+    ttk.Label(status_panel, textvariable=status_text, font=("Segoe UI", 11),
+              anchor="center", wraplength=570, justify="center").pack(fill="x")
+    ttk.Label(status_panel, textvariable=countdown_text, font=("Segoe UI", 10),
+              anchor="center").pack(fill="x")
+    progress_slot = ttk.Frame(status_panel, height=14)
+    progress_slot.pack(fill="x", padx=105, pady=(2, 0))
+    progress_slot.pack_propagate(False)
+    progress_bar = ttk.Progressbar(progress_slot, orient="horizontal", mode="determinate", maximum=100)
 
     meetings = ttk.LabelFrame(control_tab, text="Calendar", padding=8)
     meetings.pack(fill="x", padx=12, pady=5)
@@ -1283,11 +1345,6 @@ def run():
     mode_var.trace_add("write", sync_mode)
     sync_mode()
 
-    connections = ttk.LabelFrame(control_tab, text="Connections", padding=8)
-    connections.pack(fill="x", padx=12, pady=(5, 10))
-    ttk.Label(connections, textvariable=calendar_connection_text).pack(anchor="w")
-    ttk.Label(connections, textvariable=serial_status_text).pack(anchor="w")
-
     # ---------------- Settings tab ----------------
     general = categories["General"]
     general_group = ttk.LabelFrame(general, text="Startup and behavior", padding=10)
@@ -1300,101 +1357,18 @@ def run():
     tray_help = ("The tray icon is available in the Windows notification area." if tray_started else
                  "Tray unavailable. Install pystray and Pillow, then restart the app.")
     ttk.Label(general, text=tray_help, wraplength=500).pack(anchor="w", padx=12, pady=8)
-    # Serial / Hardware
-    serial_group = ttk.LabelFrame(categories["Hardware"], text="Serial / Hardware")
+    # Automatic serial discovery needs no dedicated Hardware tab.
+    # Keep uncommon device settings available in Advanced.
+    serial_group = ttk.LabelFrame(categories["Advanced"], text="Device connection", padding=6)
     serial_group.pack(fill="x", padx=10, pady=5)
-
-    baud_var = baudrate_var
-
-    # --- Port dropdown ---
-    ttk.Label(serial_group, text="Serial port:").grid(row=0, column=0, sticky="w", padx=6, pady=4)
-
-    # Keep a mapping of label -> device so we can store only the device in config
-    _port_label_to_dev: dict[str, str] = {}
-    _port_combo = ttk.Combobox(serial_group, state="readonly", width=50)
-    _port_combo.grid(row=0, column=1, sticky="w", padx=6, pady=4)
-
-
-    def _select_by_device(dev: str) -> bool:
-        """Select a combobox row by device path (e.g., 'COM5'). Returns True if found."""
-        if not dev:
-            return False
-        for label, d in _port_label_to_dev.items():
-            if d == dev:
-                _port_combo.set(label)
-                serial_port_var.set(d)   # keep var in sync even if <<ComboboxSelected>> doesn't fire
-                return True
-        return False
-
-    def _current_combo_device() -> str:
-        """Device currently shown in the combobox (empty if none)."""
-        lbl = _port_combo.get()
-        return _port_label_to_dev.get(lbl, "")
-
-    def _populate_ports(keep_selection: bool = True, fallback_to_first: bool = False):
-        """
-        Refresh the combobox items.
-        - If keep_selection is True: preserve the current device if still present.
-        - Else: try saved device (serial_port_var) if present.
-        - If neither present (or not found) and fallback_to_first is True: select first available.
-        - Otherwise leave blank (no forced change).
-        """
-        # Remember what's currently selected in the UI and what is saved
-        current_dev = _current_combo_device()
-        saved_dev = (serial_port_var.get() or "").strip()
-
-        # Rebuild mapping
-        _port_label_to_dev.clear()
-        ports = scan_serial_ports()
-        labels = []
-        for dev, label in ports:
-            _port_label_to_dev[label] = dev
-            labels.append(label)
-
-        # Update list
-        _port_combo["values"] = labels
-
-        # Try to keep the current selection if requested
-        if keep_selection and current_dev and _select_by_device(current_dev):
-            return
-
-        # Else try saved device
-        if saved_dev and _select_by_device(saved_dev):
-            return
-
-        # Else optionally pick first, or clear
-        if fallback_to_first and labels:
-            first_label = labels[0]
-            _port_combo.set(first_label)
-            serial_port_var.set(_port_label_to_dev[first_label])
-        else:
-            _port_combo.set("")
-            serial_port_var.set(saved_dev)
-
-    def _on_port_change(event=None):
-        label = _port_combo.get()
-        serial_port_var.set(_port_label_to_dev.get(label, ""))
-
-    _port_combo.bind("<<ComboboxSelected>>", _on_port_change)
-
-    # Initial population: keep saved/selected if possible, don't force first
-    _populate_ports(keep_selection=True, fallback_to_first=False)
-
-    # Refresh button
-    ttk.Button(serial_group, text="Refresh",
-        command=lambda: _populate_ports(keep_selection=True, fallback_to_first=False)
-        ).grid(row=0, column=2, sticky="w", padx=6, pady=4)
-
-    # Simulate + Baud
-    ttk.Checkbutton(serial_group, text="Simulate (no serial)", variable=simulate_var)\
-    .grid(row=1, column=0, sticky="w", padx=6, pady=4)
-    ttk.Label(serial_group, text="Baud:").grid(row=1, column=1, sticky="w", padx=(6,2), pady=4)
-    ttk.Entry(serial_group, width=10, textvariable=baud_var).grid(row=1, column=1, sticky="e", padx=(0,6), pady=4)
-
+    ttk.Label(serial_group, text="Busy Light is detected automatically using PING/PONG.",
+              wraplength=500).grid(row=0, column=0, columnspan=3, sticky="w", padx=6, pady=4)
+    ttk.Checkbutton(serial_group, text="Simulate (no serial)", variable=simulate_var).grid(
+        row=1, column=0, columnspan=3, sticky="w", padx=6, pady=4)
+    ttk.Label(serial_group, text="Baud rate:").grid(row=2, column=0, sticky="w", padx=6, pady=4)
+    ttk.Entry(serial_group, width=10, textvariable=baudrate_var).grid(row=2, column=1, sticky="w", padx=6, pady=4)
     ttk.Label(serial_group, text="Retry interval [s]:").grid(row=3, column=0, sticky="w", padx=6, pady=4)
-    ttk.Entry(serial_group, textvariable=serial_retry_var, width=8).grid(row=3, column=1, sticky="w", padx=6, pady=4)
-
-
+    ttk.Entry(serial_group, width=8, textvariable=serial_retry_var).grid(row=3, column=1, sticky="w", padx=6, pady=4)
 
     # Heartbeat / ACK
     hb_cfg = ttk.LabelFrame(categories["Advanced"], text="Heartbeat & ACK")
@@ -1510,6 +1484,12 @@ def run():
     ttk.Button(colors_cfg, text="Reset colors to defaults", command=reset_colors_to_defaults)\
         .grid(row=len(color_rows), column=0, columnspan=4, sticky="w", padx=5, pady=5)
 
+    # Connection details belong in Diagnostics rather than the Control tab.
+    connections = ttk.LabelFrame(categories["Diagnostics"], text="Connection status", padding=8)
+    connections.pack(fill="x", padx=10, pady=5)
+    ttk.Label(connections, textvariable=calendar_connection_text).pack(anchor="w", pady=2)
+    ttk.Label(connections, textvariable=serial_status_text).pack(anchor="w", pady=2)
+
     # Logging UI + open buttons
     log_cfg = ttk.LabelFrame(categories["Diagnostics"], text="Logging")
     log_cfg.pack(fill="x", padx=10, pady=5)
@@ -1543,7 +1523,7 @@ def run():
 
     def save_config_from_gui():
         try:
-            baud = int(baud_var.get())
+            baud = int(baudrate_var.get())
             if baud <= 0:
                 raise ValueError("Baud rate must be positive.")
             # Apply registry changes only when explicitly saving settings.
@@ -1557,7 +1537,7 @@ def run():
         config["close_to_tray"] = bool(close_to_tray_var.get())
         config["remember_window_geometry"] = bool(remember_geometry_var.get())
         # Serial
-        config["serial_port"] = serial_port_var.get().strip()
+        # Retain the saved preferred port; discovery checks all available ports.
         config["baudrate"] = baud
         config["simulate"] = bool(simulate_var.get())
         update_int("serial_retry_seconds", serial_retry_var, 1, None)
@@ -1667,8 +1647,7 @@ def run():
                      next_heartbeat=0.0, hb_pending=False, hb_buffer="")
         serial_status_text.set("Serial: simulation mode" if config.get("simulate") else "Serial: reconnecting...")
 
-    ttk.Button(serial_group, text="Reconnect device", command=reconnect_device).grid(row=2, column=0, padx=6, pady=6, sticky="w")
-    ttk.Button(connections, text="Reconnect", command=reconnect_device).pack(anchor="w", pady=(4, 0))
+    ttk.Button(connections, text="Reconnect device", command=reconnect_device).pack(anchor="w", pady=(4, 0))
 
     def restore_window():
         root.deiconify()
@@ -1834,7 +1813,6 @@ def run():
             else:
                 r, g, b = base_r, base_g, base_b
 
-            status_text.set(f"Status (auto): {state['current_status']}")
         else:
             # Manual mode: use the selected status and its configured color
             selected = (manual_status_var.get() or "free").lower()
@@ -1850,7 +1828,6 @@ def run():
             else:
                 r, g, b = base_r, base_g, base_b
 
-            status_text.set(f"Status (manual): {selected}")
 
         
         # Apply the icon
@@ -1902,8 +1879,23 @@ def run():
         }
         status_big_text.set(mapping.get(state["current_status"], "UNKNOWN"))
         status_rgb = get_status_color_from_config(state["current_status"], config)
-        label_rgb = status_rgb if max(status_rgb) >= 70 else (90, 90, 90)
-        big_label.config(fg=rgb_to_hex(label_rgb))
+        label_rgb = readable_status_rgb(status_rgb, panel_rgb)
+        big_label.configure(foreground=rgb_to_hex(label_rgb))
+        if mode_var.get() == "manual":
+            description = "Manual status selected"
+        elif state.get("override_active") and state["current_status"] != "upcoming_busy":
+            description = "Temporary status override active"
+        elif not in_working_hours(now_dt, config):
+            description = "Outside working hours"
+        else:
+            description = {
+                "free": "Your calendar is currently free",
+                "busy": "You are currently in a meeting",
+                "upcoming_busy": "Your next meeting is about to start",
+                "oof": "You are marked as out of office",
+                "unknown": "Outlook calendar is unavailable",
+            }.get(state["current_status"], "Waiting for calendar status")
+        status_text.set(description)
         next_hint = f" | Next: {nm['start']:%H:%M}" if nm else ""
         tray.update(state["current_status"], status_rgb, f"Busy Light: {status_big_text.get()}{next_hint}")
         if nm is not None:
@@ -1950,6 +1942,16 @@ def run():
                 countdown_text.set("")
                 progress_bar["value"] = 0
 
+        # Only display a progress bar when there is a relevant countdown.
+        if countdown_text.get():
+            if not progress_bar.winfo_manager():
+                progress_bar.pack(fill="x", expand=True)
+        elif progress_bar.winfo_manager():
+            progress_bar.pack_forget()
+
+        # Update the preview independently of serial writes.
+        update_status_indicator(current_color, state["current_status"])
+
         # Push LED if color changed
         if state.get("serial_needs_resync") or current_color != state["last_color"]:
             if config.get("log_color_changes", True):
@@ -1971,7 +1973,6 @@ def run():
 
             state["serial_needs_resync"] = False
             state["last_color"] = current_color
-            preview_canvas.itemconfig(preview_circle, fill=rgb_to_hex(current_color))
 
         root.after(max(20, int(config.get("gui_tick_ms", 100))), update_loop)
 
@@ -2014,7 +2015,10 @@ def run():
         else:
             exit_application()
 
-    ttk.Button(btn_frame, text="Exit application", command=exit_application).pack(side="right", padx=5)
+    # Account for the taller Control layout and native font/DPI scaling.
+    root.update_idletasks()
+    root.minsize(max(630, control_tab.winfo_reqwidth() + 8),
+                 max(600, control_tab.winfo_reqheight() + 40))
     root.protocol("WM_DELETE_WINDOW", on_close)
     root.after(100, process_tray_actions)
     root.after(max(20, int(config.get("gui_tick_ms", 100))), update_loop)
