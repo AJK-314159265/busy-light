@@ -3,6 +3,8 @@ import ctypes
 import json
 import logging
 import os
+import queue
+import threading
 import subprocess
 import sys
 import time
@@ -28,7 +30,7 @@ import serial  # pip install pyserial
 # -----------------------------------------------------------------------------
 # App / config paths
 # -----------------------------------------------------------------------------
-__version__ = "1.0.3"
+__version__ = "1.1.0"
 APP_NAME = "CalendarBusyLight"
 CONFIG_BASENAME = "calendar_busy_light_config.json"
 
@@ -60,6 +62,13 @@ DEFAULT_CONFIG = {
         "oof": "./assets/out_of_office.ico",
         "unknown": ""
     }, 
+
+    # General behavior (startup is opt-in)
+    "start_with_windows": False,
+    "start_minimized": False,
+    "close_to_tray": True,
+    "remember_window_geometry": True,
+    "window_geometry": "",
 
     # Serial / hardware
     "serial_port": "COM26",
@@ -105,7 +114,7 @@ DEFAULT_CONFIG = {
     "heartbeat_response": "PONG",
     "heartbeat_timeout_ms": 500,
 
-    # Quick Override (we now use this for BUSY-for-N-min)
+    # Quick Override
     "quick_override_enabled": True,
     "quick_override_default_minutes": 15,  # used for Busy for N minutes
 }
@@ -151,7 +160,7 @@ def load_config() -> dict:
         print(f"Failed to load config from {path}, using defaults: {e}")
     return cfg
 
-def save_config(config: dict) -> None:
+def save_config(config: dict) -> bool:
     path = CONFIG_PATH
     # sanitize + deep copy
     safe_cfg = json.loads(json.dumps(config))
@@ -169,6 +178,7 @@ def save_config(config: dict) -> None:
             json.dump(safe_cfg, f, indent=2)
         os.replace(tmp, path)  # atomic on Windows 10+
         print("Configuration saved to", path)
+        return True
     except Exception as e:
         try:
             if os.path.exists(tmp):
@@ -176,6 +186,7 @@ def save_config(config: dict) -> None:
         except Exception:
             pass
         print("Failed to save config:", e)
+        return False
 # -----------------------------------------------------------------------------
 # Helpers: that safely narrows the Meeting type before index it
 # -----------------------------------------------------------------------------
@@ -278,59 +289,187 @@ def format_outlook_date(dt: datetime) -> str:
 #   - Now supports forcing either 'free' (until meeting end) OR 'busy' (for N min).
 #   - UPCOMING blink is never suppressed.
 # -----------------------------------------------------------------------------
-def start_override_until(ts_epoch: float, reason: str, state: dict, forced_status: str):
-    """Activate override until a specific epoch timestamp; forced_status in {'free','busy'}."""
-    if forced_status not in ("free", "busy"):
-        forced_status = "free"
-    state["override_active"] = True
-    state["override_until_ts"] = float(ts_epoch)
-    state["override_reason"] = reason
-    state["override_status"] = forced_status
-    try:
-        LOGGER.info("Override → %s until %s (%s)",
-                    forced_status.upper(),
-                    time.strftime("%H:%M:%S", time.localtime(ts_epoch)), reason)
-    except Exception:
-        pass
+def start_override_until(ts_epoch: float | None, reason: str, state: dict, forced_status: str):
+    """Activate a temporary override; None means until manually cancelled."""
+    if forced_status not in ("free", "busy", "oof"):
+        raise ValueError("Invalid override status")
+    state.update(override_active=True, override_until_ts=ts_epoch,
+                 override_reason=reason, override_status=forced_status)
+    until = "cancelled" if ts_epoch is None else time.strftime("%H:%M:%S", time.localtime(ts_epoch))
+    LOGGER.info("Override: %s until %s (%s)", forced_status.upper(), until, reason)
+
 
 def start_busy_override_for_minutes(mins: int, state: dict):
-    """Activate override to BUSY for N minutes from now."""
-    secs = max(1, int(mins) * 60)
-    start_override_until(time.time() + secs, f"{mins} min", state, forced_status="busy")
+    """Activate a busy override for the selected number of minutes."""
+    start_override_until(time.time() + max(1, int(mins) * 60), f"{mins} min", state, "busy")
+
 
 def cancel_override(state: dict):
-    """Cancel any active override."""
     if state.get("override_active"):
-        try:
-            LOGGER.info("Override cancelled")
-        except Exception:
-            pass
-    state["override_active"] = False
-    state["override_until_ts"] = None
-    state["override_reason"] = ""
-    state["override_status"] = None
+        LOGGER.info("Override cancelled")
+    state.update(override_active=False, override_until_ts=None,
+                 override_reason="", override_status=None)
+
 
 def apply_override(status: str, state: dict) -> str:
-    """
-    While override is active, force status to the requested override status,
-    but NEVER suppress 'upcoming_busy' (keep blinking for the next meeting).
-    """
+    """Expire timed overrides and preserve upcoming meeting warnings."""
     if not state.get("override_active"):
         return status
-
-    # Preserve UPCOMING blink
-    if status == "upcoming_busy":
-        return "upcoming_busy"
-
-    until_ts = state.get("override_until_ts")
-    if until_ts is None or time.time() >= float(until_ts):
+    until = state.get("override_until_ts")
+    if until is not None and time.time() >= float(until):
         cancel_override(state)
         return status
+    if status == "upcoming_busy":
+        return status
+    forced = state.get("override_status")
+    return forced if forced in ("free", "busy", "oof") else status
 
-    forced = (state.get("override_status") or "").lower()
-    if forced in ("free", "busy"):
-        return forced
-    return status
+
+# -----------------------------------------------------------------------------
+# Windows startup and optional tray integration
+# -----------------------------------------------------------------------------
+STARTUP_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def startup_command() -> str:
+    """Use the current interpreter and an absolute script path."""
+    exe = os.path.abspath(sys.executable)
+    if getattr(sys, "frozen", False):
+        return subprocess.list2cmdline([exe])
+    pythonw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    if os.path.basename(exe).lower() in ("python.exe", "pythonw.exe") and os.path.isfile(pythonw):
+        exe = pythonw
+    return subprocess.list2cmdline([exe, os.path.abspath(__file__)])
+
+
+def windows_startup_enabled() -> bool:
+    if sys.platform != "win32":
+        return False
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_KEY) as key:
+            winreg.QueryValueEx(key, APP_NAME)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def set_windows_startup(enabled: bool) -> None:
+    """Register only for the current Windows user; no elevation required."""
+    if sys.platform != "win32":
+        if enabled:
+            raise OSError("Windows startup is only supported on Windows.")
+        return
+    import winreg
+    if enabled:
+        command = startup_command()
+        if len(command) > 260:
+            raise ValueError("Startup command is too long. Move the app to a shorter path.")
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, STARTUP_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, command)
+    else:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_KEY, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.DeleteValue(key, APP_NAME)
+        except FileNotFoundError:
+            pass
+
+
+class TrayController:
+    """Windows tray icon. Callbacks enqueue actions; only Tk handles the UI."""
+
+    def __init__(self):
+        self.actions = queue.SimpleQueue()
+        self.ready = threading.Event()
+        self.stopping = threading.Event()
+        self.icon = None
+        self.thread = None
+        self.last_display = None
+
+    def start(self) -> bool:
+        if sys.platform != "win32":
+            return False
+        try:
+            import pystray
+            from PIL import Image, ImageDraw
+            self.Image, self.ImageDraw = Image, ImageDraw
+            def action(name):
+                return lambda icon, item: self.actions.put(name)
+            item = pystray.MenuItem
+            menu = pystray.Menu(
+                item("Open Busy Light", action("open"), default=True),
+                pystray.Menu.SEPARATOR,
+                item("Automatic mode", action("auto")),
+                item("Free", action("free")),
+                item("Busy for 15 minutes", action("busy15")),
+                item("Upcoming busy (blink)", action("upcoming_busy")),
+                item("Out of office", action("oof")),
+                pystray.Menu.SEPARATOR,
+                item("Settings", action("settings")),
+                item("Reconnect device", action("reconnect")),
+                item("Exit", action("exit")),
+            )
+            self.icon = pystray.Icon(APP_NAME, self.image((128, 128, 128)), APP_NAME, menu)
+            self.thread = threading.Thread(target=self._run, name="BusyLightTray", daemon=True)
+            self.thread.start()
+            return True
+        except Exception:
+            LOGGER.exception("Tray unavailable; keeping normal window behavior")
+            return False
+
+    def image(self, rgb):
+        img = self.Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        draw = self.ImageDraw.Draw(img)
+        draw.ellipse((4, 4, 60, 60), fill=(*rgb, 255), outline=(120, 120, 120, 255), width=3)
+        return img
+
+    def _run(self):
+        def setup(icon):
+            try:
+                if self.stopping.is_set():
+                    icon.stop()
+                    return
+                icon.visible = True
+                self.ready.set()
+                if self.stopping.is_set():
+                    icon.stop()
+            except Exception:
+                LOGGER.exception("Could not show tray icon")
+                self.actions.put("tray_failed")
+        try:
+            self.icon.run(setup=setup)
+        except Exception:
+            LOGGER.exception("Tray loop failed")
+        finally:
+            self.ready.clear()
+            if not self.stopping.is_set():
+                self.actions.put("tray_failed")
+
+    def update(self, status, rgb, tooltip):
+        if not self.ready.is_set():
+            return
+        # Keep the tray icon steady, even while the hardware LED blinks.
+        display = (status, rgb, tooltip[:127])
+        if display == self.last_display:
+            return
+        try:
+            if self.last_display is None or display[:2] != self.last_display[:2]:
+                self.icon.icon = self.image(rgb)
+            self.icon.title = display[2]
+            self.last_display = display
+        except Exception:
+            LOGGER.exception("Tray update failed")
+            self.ready.clear()
+            self.actions.put("tray_failed")
+
+    def stop(self):
+        self.stopping.set()
+        if self.icon is not None:
+            try:
+                self.icon.stop()
+            except Exception:
+                LOGGER.exception("Tray shutdown failed")
+
 
 # -----------------------------------------------------------------------------
 # Helper to open links
@@ -612,12 +751,10 @@ def open_serial_port(config: dict, logger=None) -> Optional[serial.Serial]:
     return None
 
 
-def send_color(serial_port, r: int, g: int, b: int, config: dict) -> bool:
-    """
-    Send color command. Returns True if sent, False if port missing/broken.
-    """
+def send_color(serial_port, r: int, g: int, b: int, config: dict) -> None:
+    """Send a color; propagate serial errors to the reconnect handler."""
     if config.get("simulate", False) or serial_port is None:
-        return True
+        return
 
     cmd = f"{r} {g} {b}\n"
     serial_port.write(cmd.encode("ascii"))
@@ -909,7 +1046,15 @@ def run():
     LOGGER = setup_logging(config)
     apply_windows_taskbar_id("com.mycalendarbusylight")
     root = tk.Tk()
-    root.title("Calendar Busy Light")
+    root.title(f"Calendar Busy Light — {__version__}")
+    root.minsize(630, 510)
+    if config.get("remember_window_geometry") and config.get("window_geometry"):
+        try:
+            root.geometry(config["window_geometry"])
+        except tk.TclError:
+            pass
+    tray = TrayController()
+    tray_started = tray.start()
     #apply_app_icon(root, config)
     set_status_taskbar_icon(root, config, "unknown")
     
@@ -958,7 +1103,17 @@ def run():
     next_meeting_text = tk.StringVar(value="Next: none")
     countdown_text = tk.StringVar(value="")
 
+    calendar_connection_text = tk.StringVar(value="Outlook: waiting for calendar")
     # Settings vars
+    try:
+        startup_registered = windows_startup_enabled()
+    except OSError:
+        LOGGER.exception("Could not read Windows startup registration")
+        startup_registered = bool(config.get("start_with_windows", False))
+    startup_var = tk.BooleanVar(value=startup_registered)
+    start_minimized_var = tk.BooleanVar(value=bool(config.get("start_minimized", False)))
+    close_to_tray_var = tk.BooleanVar(value=bool(config.get("close_to_tray", True)))
+    remember_geometry_var = tk.BooleanVar(value=bool(config.get("remember_window_geometry", True)))
     serial_port_var = tk.StringVar(value=config.get("serial_port", "COM26"))
     baudrate_var = tk.IntVar(value=int(config.get("baudrate", 115200)))
     simulate_var = tk.BooleanVar(value=bool(config.get("simulate", False)))
@@ -1002,104 +1157,154 @@ def run():
     control_tab = ttk.Frame(notebook)
     about_tab = ttk.Frame(notebook)
     notebook.add(control_tab, text="Control")
-    settings_outer, settings_inner = make_scrolled_tab(notebook, "Settings")
+    settings_outer = ttk.Frame(notebook)
+    notebook.add(settings_outer, text="Settings")
+    settings_tabs = ttk.Notebook(settings_outer)
+    settings_tabs.pack(fill="both", expand=True, padx=8, pady=8)
+    categories = {}
+    for category in ("General", "Calendar", "Working hours", "Appearance", "Hardware", "Advanced", "Diagnostics"):
+        _, categories[category] = make_scrolled_tab(settings_tabs, category)
     notebook.add(about_tab, text="About / Licenses")
 
     # ---------------- Control tab ----------------
-    mode_frame = ttk.LabelFrame(control_tab, text="Mode"); mode_frame.pack(fill="x", padx=10, pady=5)
-    ttk.Radiobutton(mode_frame, text="Auto (Outlook calendar)", variable=mode_var, value="auto").pack(side="left", padx=5, pady=5)
-    ttk.Radiobutton(mode_frame, text="Manual", variable=mode_var, value="manual").pack(side="left", padx=5, pady=5)
+    header = ttk.Frame(control_tab, padding=(12, 12, 12, 4))
+    header.pack(fill="x")
+    ttk.Label(header, text="Calendar Busy Light", font=("Segoe UI", 14, "bold")).pack(side="left")
+    ttk.Label(header, text=f"v{__version__}").pack(side="right")
+    status_panel = ttk.Frame(control_tab, padding=8)
+    status_panel.pack(fill="x")
+    preview_canvas = tk.Canvas(status_panel, width=100, height=100, highlightthickness=0)
+    preview_canvas.pack(side="left", padx=(4, 16))
+    preview_circle = preview_canvas.create_oval(9, 9, 91, 91, fill="black", outline="#888", width=2)
+    status_details = ttk.Frame(status_panel)
+    status_details.pack(side="left", fill="x", expand=True)
+    big_label = tk.Label(status_details, textvariable=status_big_text, font=("Segoe UI", 20, "bold"))
+    big_label.pack(anchor="w")
+    ttk.Label(status_details, textvariable=status_text).pack(anchor="w")
+    ttk.Label(status_details, textvariable=countdown_text, font=("Segoe UI", 11)).pack(anchor="w")
+    progress_bar = ttk.Progressbar(status_details, orient="horizontal", mode="determinate", maximum=100)
+    progress_bar.pack(fill="x", pady=(6, 0))
 
-    # Manual status
-    manual_frame = ttk.LabelFrame(control_tab, text="Manual status")
-    manual_frame.pack(fill="x", padx=10, pady=5)
+    meetings = ttk.LabelFrame(control_tab, text="Calendar", padding=8)
+    meetings.pack(fill="x", padx=12, pady=5)
+    for var in (current_meeting_text, next_meeting_text):
+        label = ttk.Label(meetings, textvariable=var, wraplength=570, justify="left")
+        label.pack(fill="x", pady=3)
 
-    # Manual status - Radio buttons for statuses
-    for key, label in [
-        ("free", "Free"),
-        ("busy", "Busy"),
-        ("upcoming_busy", "Upcoming busy (blink)"),
-        ("oof", "Out of office"),
-    ]:
-        ttk.Radiobutton(
-            manual_frame, text=label, variable=manual_status_var, value=key
-        ).pack(side="left", padx=6, pady=5)
+    def resize_meeting_labels(event):
+        for child in meetings.winfo_children():
+            child.configure(wraplength=max(200, event.width - 24))
+    meetings.bind("<Configure>", resize_meeting_labels)
 
-    # Quick override section
-    override_frame = ttk.LabelFrame(control_tab, text="Quick override")
-    override_frame.pack(fill="x", padx=10, pady=8)
+    mode_frame = ttk.LabelFrame(control_tab, text="Mode", padding=6)
+    mode_frame.pack(fill="x", padx=12, pady=5)
+    ttk.Radiobutton(mode_frame, text="Automatic (Outlook)", variable=mode_var, value="auto").pack(side="left", padx=5)
+    ttk.Radiobutton(mode_frame, text="Manual", variable=mode_var, value="manual").pack(side="left", padx=5)
+    manual_frame = ttk.Frame(control_tab, padding=(12, 0))
+    manual_frame.pack(fill="x")
+    manual_buttons = []
+    for key, label in (("free", "Free"), ("busy", "Busy"), ("upcoming_busy", "Upcoming (blink)"), ("oof", "Out of office")):
+        button = ttk.Radiobutton(manual_frame, text=label, variable=manual_status_var, value=key)
+        button.pack(side="left", padx=5)
+        manual_buttons.append(button)
+
+    override_frame = ttk.LabelFrame(control_tab, text="Temporary override", padding=8)
+    override_frame.pack(fill="x", padx=12, pady=5)
     override_info_var = tk.StringVar(value="No override active")
-    ttk.Label(override_frame, textvariable=override_info_var).pack(anchor="w", padx=8, pady=(4, 6))
+    override_choice = tk.StringVar(value="Busy")
+    duration_choice = tk.StringVar(value=f"{int(config.get('quick_override_default_minutes', 15))} minutes")
+    ttk.Label(override_frame, textvariable=override_info_var).pack(anchor="w", pady=(0, 5))
+    override_controls = ttk.Frame(override_frame)
+    override_controls.pack(fill="x")
+    ttk.Combobox(override_controls, state="readonly", width=14, textvariable=override_choice,
+                 values=("Busy", "Free", "Out of office")).pack(side="left", padx=(0, 6))
+    durations = tuple(dict.fromkeys(("5 minutes", "15 minutes", "30 minutes", "60 minutes", duration_choice.get(),
+                                    "Until meeting ends", "Until end of workday", "Until cancelled")))
+    ttk.Combobox(override_controls, state="readonly", width=23, textvariable=duration_choice,
+                 values=durations).pack(side="left", padx=(0, 6))
 
     def update_override_banner():
-        """Refresh small banner text + countdown."""
-        if state.get("override_active"):
-            secs_left = max(0, int(state["override_until_ts"] - time.time()))
-            mm, ss = divmod(secs_left, 60)
-            reason = state.get("override_reason", "")
-            forced = (state.get("override_status") or "").upper()
-            override_info_var.set(f"{forced} (override: {reason}) — {mm:02d}:{ss:02d} left")
-        else:
+        if not state.get("override_active"):
             override_info_var.set("No override active")
-
-    def do_free_until_meeting_end():
-        """Override to FREE until current meeting ends."""
-        cur = as_meeting(state.get("current_meeting"))
-        if cur is None:
-            messagebox.showinfo("No active meeting", "There is no ongoing meeting.")
             return
-        until_ts = cur["end"].timestamp()  # datetime → epoch seconds
-        start_override_until(until_ts, "until meeting end", state, forced_status="free")
+        until = state.get("override_until_ts")
+        if until is not None and time.time() >= until:
+            cancel_override(state)
+            override_info_var.set("No override active")
+            return
+        remaining = "until cancelled"
+        if until is not None:
+            mm, ss = divmod(max(0, int(until - time.time())), 60)
+            remaining = f"{mm:02d}:{ss:02d} left"
+        forced = str(state.get("override_status", "")).upper().replace("OOF", "OUT OF OFFICE")
+        paused = " (upcoming warning takes priority)" if state.get("calendar_status") == "upcoming_busy" else ""
+        override_info_var.set(f"{forced} — {remaining}{paused}")
+
+    def activate_override(forced, until, reason):
+        mode_var.set("auto")
+        start_override_until(until, reason, state, forced)
         update_override_banner()
 
-    def do_busy_for_n_minutes():
-        """Override to BUSY for N minutes from settings."""
-        mins = int(config.get("quick_override_default_minutes", 15))
-        start_busy_override_for_minutes(mins, state)
-        update_override_banner()
+    def do_override():
+        forced = {"Busy": "busy", "Free": "free", "Out of office": "oof"}[override_choice.get()]
+        duration = duration_choice.get()
+        now = datetime.now()
+        if duration == "Until meeting ends":
+            meeting = as_meeting(state.get("current_meeting"))
+            if meeting is None or meeting["end"] <= now:
+                messagebox.showinfo("No active meeting", "There is no ongoing meeting.")
+                return
+            until = meeting["end"].timestamp()
+        elif duration == "Until end of workday":
+            end = now.replace(hour=int(config.get("work_end_hour", 17)), minute=int(config.get("work_end_minute", 0)), second=0, microsecond=0)
+            if not in_working_hours(now, config) or end <= now:
+                messagebox.showinfo("Outside working hours", "There is no remaining working time today.")
+                return
+            until = end.timestamp()
+        elif duration == "Until cancelled":
+            until = None
+        else:
+            until = time.time() + max(1, int(duration.split()[0])) * 60
+        activate_override(forced, until, duration)
 
     def do_cancel_override():
         cancel_override(state)
         update_override_banner()
 
-    btns = ttk.Frame(override_frame); btns.pack(anchor="w", padx=8, pady=(0,6))
-    ttk.Button(btns, text="Free until meeting end", command=do_free_until_meeting_end).pack(side="left", padx=(0,6))
-    ttk.Button(btns, text=f"Busy for {int(config.get('quick_override_default_minutes',15))} min",
-               command=do_busy_for_n_minutes).pack(side="left", padx=(0,6))
-    ttk.Button(btns, text="Cancel override", command=do_cancel_override).pack(side="left")
+    ttk.Button(override_controls, text="Apply", command=do_override).pack(side="left", padx=(0, 5))
+    ttk.Button(override_controls, text="Cancel override", command=do_cancel_override).pack(side="left")
 
-    # Big status label
-    big_label = tk.Label(control_tab, textvariable=status_big_text, font=("Segoe UI", 18, "bold"))
-    big_label.pack(pady=(6, 2))
+    def sync_mode(*_):
+        manual = mode_var.get() == "manual"
+        for button in manual_buttons:
+            button.state(["!disabled"] if manual else ["disabled"])
+        if manual:
+            do_cancel_override()
+    mode_var.trace_add("write", sync_mode)
+    sync_mode()
 
-    status_frame = ttk.Frame(control_tab); status_frame.pack(fill="x", padx=10, pady=5)
-    ttk.Label(status_frame, textvariable=status_text).pack(anchor="w")
-    ttk.Label(status_frame, textvariable=serial_status_text).pack(anchor="w")
-    ttk.Label(status_frame, textvariable=current_meeting_text).pack(anchor="w")
-    ttk.Label(status_frame, textvariable=next_meeting_text).pack(anchor="w")
-    ttk.Label(status_frame, textvariable=countdown_text).pack(anchor="w")
-
-    # Big circle indicator
-    preview_canvas = tk.Canvas(control_tab, width=120, height=120, highlightthickness=0)
-    preview_canvas.pack(pady=10)
-    preview_circle = preview_canvas.create_oval(10, 10, 110, 110, fill="black", outline="#444", width=2)
-
-    # Progress bar
-    progress_frame = ttk.Frame(control_tab); progress_frame.pack(fill="x", padx=10, pady=(0,10))
-    ttk.Label(progress_frame, text="Progress:").pack(side="left")
-    progress_bar = ttk.Progressbar(progress_frame, orient="horizontal", mode="determinate",
-                                   length=220, maximum=100)
-    progress_bar.pack(side="left", padx=8)
+    connections = ttk.LabelFrame(control_tab, text="Connections", padding=8)
+    connections.pack(fill="x", padx=12, pady=(5, 10))
+    ttk.Label(connections, textvariable=calendar_connection_text).pack(anchor="w")
+    ttk.Label(connections, textvariable=serial_status_text).pack(anchor="w")
 
     # ---------------- Settings tab ----------------
+    general = categories["General"]
+    general_group = ttk.LabelFrame(general, text="Startup and behavior", padding=10)
+    general_group.pack(fill="x", padx=10, pady=8)
+    for label, variable in (("Start automatically with Windows", startup_var),
+                            ("Start minimized to the system tray", start_minimized_var),
+                            ("Close window to system tray", close_to_tray_var),
+                            ("Remember window position and size", remember_geometry_var)):
+        ttk.Checkbutton(general_group, text=label, variable=variable).pack(anchor="w", pady=5)
+    tray_help = ("The tray icon is available in the Windows notification area." if tray_started else
+                 "Tray unavailable. Install pystray and Pillow, then restart the app.")
+    ttk.Label(general, text=tray_help, wraplength=500).pack(anchor="w", padx=12, pady=8)
     # Serial / Hardware
-    serial_group = ttk.LabelFrame(settings_inner, text="Serial / Hardware")
+    serial_group = ttk.LabelFrame(categories["Hardware"], text="Serial / Hardware")
     serial_group.pack(fill="x", padx=10, pady=5)
 
-    # existing vars you likely already have:
-    simulate_var = tk.BooleanVar(value=bool(config.get("simulate", False)))
-    baud_var = tk.IntVar(value=int(config.get("baudrate", 115200)))
-    serial_port_var = tk.StringVar(value=(config.get("serial_port") or ""))
+    baud_var = baudrate_var
 
     # --- Port dropdown ---
     ttk.Label(serial_group, text="Serial port:").grid(row=0, column=0, sticky="w", padx=6, pady=4)
@@ -1109,8 +1314,6 @@ def run():
     _port_combo = ttk.Combobox(serial_group, state="readonly", width=50)
     _port_combo.grid(row=0, column=1, sticky="w", padx=6, pady=4)
 
-    # mapping label -> device (e.g., "COM5 — Arduino Leonardo ..." -> "COM5")
-    _port_label_to_dev: dict[str, str] = {}
 
     def _select_by_device(dev: str) -> bool:
         """Select a combobox row by device path (e.g., 'COM5'). Returns True if found."""
@@ -1127,20 +1330,6 @@ def run():
         """Device currently shown in the combobox (empty if none)."""
         lbl = _port_combo.get()
         return _port_label_to_dev.get(lbl, "")
-
-    def scan_serial_ports() -> list[tuple[str, str]]:
-        ports = []
-        try:
-            for p in list_ports.comports():
-                desc = p.description or "USB Serial"
-                label = f"{p.device} — {desc}"
-                if getattr(p, "vid", None) is not None and getattr(p, "pid", None) is not None:
-                    label += f" (VID:{p.vid:04X} PID:{p.pid:04X})"
-                ports.append((p.device, label))
-            ports.sort(key=lambda t: t[0].upper())
-        except Exception:
-            pass
-        return ports
 
     def _populate_ports(keep_selection: bool = True, fallback_to_first: bool = False):
         """
@@ -1180,7 +1369,7 @@ def run():
             serial_port_var.set(_port_label_to_dev[first_label])
         else:
             _port_combo.set("")
-            serial_port_var.set("")
+            serial_port_var.set(saved_dev)
 
     def _on_port_change(event=None):
         label = _port_combo.get()
@@ -1202,13 +1391,13 @@ def run():
     ttk.Label(serial_group, text="Baud:").grid(row=1, column=1, sticky="w", padx=(6,2), pady=4)
     ttk.Entry(serial_group, width=10, textvariable=baud_var).grid(row=1, column=1, sticky="e", padx=(0,6), pady=4)
 
-    # Initial population & selection
-    _populate_ports(keep_selection=True)
-    # If a saved port exists but isn't in the list yet, keep it in the var; it will auto-reconnect later.
+    ttk.Label(serial_group, text="Retry interval [s]:").grid(row=3, column=0, sticky="w", padx=6, pady=4)
+    ttk.Entry(serial_group, textvariable=serial_retry_var, width=8).grid(row=3, column=1, sticky="w", padx=6, pady=4)
+
 
 
     # Heartbeat / ACK
-    hb_cfg = ttk.LabelFrame(settings_inner, text="Heartbeat & ACK")
+    hb_cfg = ttk.LabelFrame(categories["Advanced"], text="Heartbeat & ACK")
     hb_cfg.pack(fill="x", padx=10, pady=5)
     heartbeat_enabled_var = tk.BooleanVar(value=bool(config.get("heartbeat_enabled", True)))
     heartbeat_expect_ack_var = tk.BooleanVar(value=bool(config.get("heartbeat_expect_ack", False)))
@@ -1228,7 +1417,7 @@ def run():
     ttk.Entry(hb_cfg, textvariable=heartbeat_timeout_var, width=8).grid(row=1, column=6, sticky="w", padx=5, pady=2)
 
     # Timing
-    timing_cfg = ttk.LabelFrame(settings_inner, text="Timing")
+    timing_cfg = ttk.LabelFrame(categories["Advanced"], text="Timing")
     timing_cfg.pack(fill="x", padx=10, pady=5)
     ttk.Label(timing_cfg, text="Status refresh [s]:").grid(row=0, column=0, sticky="w", padx=5, pady=2)
     ttk.Entry(timing_cfg, textvariable=status_refresh_var, width=10).grid(row=0, column=1, padx=5, pady=2)
@@ -1238,7 +1427,7 @@ def run():
     ttk.Entry(timing_cfg, textvariable=gui_tick_var, width=10).grid(row=1, column=1, padx=5, pady=2)
 
     # Calendar logic
-    cal_cfg = ttk.LabelFrame(settings_inner, text="Calendar logic")
+    cal_cfg = ttk.LabelFrame(categories["Calendar"], text="Calendar logic")
     cal_cfg.pack(fill="x", padx=10, pady=5)
     ttk.Label(cal_cfg, text="Upcoming busy [min]:").grid(row=0, column=0, sticky="w", padx=5, pady=2)
     ttk.Entry(cal_cfg, textvariable=upcoming_busy_var, width=10).grid(row=0, column=1, padx=5, pady=2)
@@ -1248,7 +1437,7 @@ def run():
     ttk.Entry(cal_cfg, textvariable=ignore_subjects_var, width=40).grid(row=1, column=1, columnspan=3, sticky="w", padx=5, pady=2)
 
     # Working hours
-    work_cfg = ttk.LabelFrame(settings_inner, text="Working hours")
+    work_cfg = ttk.LabelFrame(categories["Working hours"], text="Working hours")
     work_cfg.pack(fill="x", padx=10, pady=5)
     ttk.Checkbutton(work_cfg, text="Weekdays only", variable=weekdays_only_var).grid(row=0, column=0, columnspan=2, sticky="w", padx=5, pady=2)
     ttk.Label(work_cfg, text="Start (HH:MM):").grid(row=1, column=0, sticky="w", padx=5, pady=2)
@@ -1261,7 +1450,7 @@ def run():
     ttk.OptionMenu(work_cfg, out_of_hours_status_var, ooh_val, *allowed_ooh).grid(row=2, column=1, padx=5, pady=2, sticky="w")
 
     # Appearance (Brightness + Fade)
-    appearance_cfg = ttk.LabelFrame(settings_inner, text="Appearance")
+    appearance_cfg = ttk.LabelFrame(categories["Appearance"], text="Appearance")
     appearance_cfg.pack(fill="x", padx=10, pady=5)
     ttk.Label(appearance_cfg, text="Brightness (%):").grid(row=0, column=0, sticky="w", padx=5, pady=2)
     def on_brightness_change(value):
@@ -1278,7 +1467,7 @@ def run():
     ttk.Entry(appearance_cfg, textvariable=fade_ms_var, width=8).grid(row=1, column=1, sticky="w", padx=5, pady=2)
 
     # Color scheme
-    colors_cfg = ttk.LabelFrame(settings_inner, text="Color scheme")
+    colors_cfg = ttk.LabelFrame(categories["Appearance"], text="Color scheme")
     colors_cfg.pack(fill="x", padx=10, pady=5)
     color_rows = [
         ("busy", "Busy (now)"),
@@ -1322,7 +1511,7 @@ def run():
         .grid(row=len(color_rows), column=0, columnspan=4, sticky="w", padx=5, pady=5)
 
     # Logging UI + open buttons
-    log_cfg = ttk.LabelFrame(settings_inner, text="Logging")
+    log_cfg = ttk.LabelFrame(categories["Diagnostics"], text="Logging")
     log_cfg.pack(fill="x", padx=10, pady=5)
     ttk.Checkbutton(log_cfg, text="Verbose calendar overview", variable=verbose_var).grid(row=0, column=0, sticky="w", padx=5, pady=2)
     ttk.Checkbutton(log_cfg, text="Show status summary", variable=summary_var).grid(row=1, column=0, sticky="w", padx=5, pady=2)
@@ -1332,7 +1521,7 @@ def run():
     ttk.Button(log_buttons, text="Open logs folder", command=open_logs_folder).pack(side="left")
 
     # Save settings
-    btn_frame = ttk.Frame(settings_inner); btn_frame.pack(fill="x", padx=10, pady=10)
+    btn_frame = ttk.Frame(settings_outer); btn_frame.pack(fill="x", padx=10, pady=(0, 10))
 
     def update_int(key, var, mn=None, mx=None):
         try:
@@ -1353,9 +1542,23 @@ def run():
         config[key] = val
 
     def save_config_from_gui():
+        try:
+            baud = int(baud_var.get())
+            if baud <= 0:
+                raise ValueError("Baud rate must be positive.")
+            # Apply registry changes only when explicitly saving settings.
+            set_windows_startup(bool(startup_var.get()))
+        except (OSError, ValueError, tk.TclError) as exc:
+            messagebox.showerror("Settings could not be saved", str(exc))
+            return
+        previous_serial = (config.get("serial_port"), config.get("baudrate"), config.get("simulate"))
+        config["start_with_windows"] = bool(startup_var.get())
+        config["start_minimized"] = bool(start_minimized_var.get())
+        config["close_to_tray"] = bool(close_to_tray_var.get())
+        config["remember_window_geometry"] = bool(remember_geometry_var.get())
         # Serial
         config["serial_port"] = serial_port_var.get().strip()
-        config["baudrate"] = int(baud_var.get())
+        config["baudrate"] = baud
         config["simulate"] = bool(simulate_var.get())
         update_int("serial_retry_seconds", serial_retry_var, 1, None)
         # Heartbeat
@@ -1398,8 +1601,21 @@ def run():
             cfg_colors[key] = list(clamp_rgb(color_state[key]))
         config["colors"] = cfg_colors
 
-        save_config(config)
+        state["next_status_refresh"] = 0.0
+        state["hb_pending"] = False
+        state["hb_buffer"] = ""
+        if previous_serial != (config.get("serial_port"), config.get("baudrate"), config.get("simulate")):
+            reconnect_device()
+        if config["remember_window_geometry"] and root.state() == "normal":
+            config["window_geometry"] = root.geometry()
+        if save_config(config):
+            settings_saved_text.set("Settings saved")
+        else:
+            settings_saved_text.set("Could not save configuration")
+            messagebox.showerror("Settings", "Could not save configuration. See the log file.")
 
+    settings_saved_text = tk.StringVar(value="")
+    ttk.Label(btn_frame, textvariable=settings_saved_text).pack(side="right", padx=8)
     ttk.Button(btn_frame, text="Save settings", command=save_config_from_gui).pack(side="left", padx=5)
 
 
@@ -1439,17 +1655,73 @@ def run():
     repo_link.grid(row=1, column=0, sticky="w", padx=8, pady=(0, 8))
     repo_link.bind("<Button-1>", lambda e: open_url("https://github.com/AJK-314159265/busy-light"))
 
-    # ---------------- Serial init ----------------
-    if not config.get("simulate", False):
-        state["ser"] = open_serial_port(config)
-        if state["ser"] is not None:
-            active = config.get("active_serial_port") or config.get("serial_port", "")
-            serial_status_text.set(f"Serial: connected on {active}")
+    # ---------------- Connection and tray actions ----------------
+    def reconnect_device():
+        ser = state.get("ser")
+        if ser is not None:
+            try:
+                ser.close()
+            except Exception:
+                LOGGER.exception("Could not close serial port")
+        state.update(ser=None, next_serial_retry=0.0, serial_needs_resync=True,
+                     next_heartbeat=0.0, hb_pending=False, hb_buffer="")
+        serial_status_text.set("Serial: simulation mode" if config.get("simulate") else "Serial: reconnecting...")
+
+    ttk.Button(serial_group, text="Reconnect device", command=reconnect_device).grid(row=2, column=0, padx=6, pady=6, sticky="w")
+    ttk.Button(connections, text="Reconnect", command=reconnect_device).pack(anchor="w", pady=(4, 0))
+
+    def restore_window():
+        root.deiconify()
+        root.lift()
+        root.focus_force()
+
+    def hide_window():
+        if tray.ready.is_set():
+            root.withdraw()
         else:
-            serial_status_text.set("Serial: disconnected (retrying...)")
-            state["next_serial_retry"] = time.time() + config.get("serial_retry_seconds", 5)
-    else:
-        serial_status_text.set("Serial: simulation mode (no hardware)")
+            root.iconify()
+
+    startup_hide_pending = bool(config.get("start_minimized")) and tray_started
+    closing = False
+
+    def process_tray_actions():
+        nonlocal startup_hide_pending
+        if closing:
+            return
+        if startup_hide_pending and tray.ready.is_set():
+            startup_hide_pending = False
+            hide_window()
+        while True:
+            try:
+                action = tray.actions.get_nowait()
+            except queue.Empty:
+                break
+            if action in ("open", "settings", "tray_failed"):
+                startup_hide_pending = False
+                restore_window()
+                if action == "settings":
+                    notebook.select(settings_outer)
+            elif action == "auto":
+                mode_var.set("auto")
+                do_cancel_override()
+                state["next_status_refresh"] = 0.0
+            elif action in ("free", "oof", "upcoming_busy"):
+                manual_status_var.set(action)
+                mode_var.set("manual")
+            elif action == "busy15":
+                activate_override("busy", time.time() + 900, "15 minutes")
+            elif action == "reconnect":
+                reconnect_device()
+            elif action == "exit":
+                exit_application()
+                return
+        root.after(100, process_tray_actions)
+
+    def on_minimize(event):
+        if event.widget is root and root.state() == "iconic" and tray.ready.is_set():
+            root.after_idle(lambda: root.withdraw() if root.state() == "iconic" and tray.ready.is_set() else None)
+
+    root.bind("<Unmap>", on_minimize)
 
     # ---------------- Main update loop ----------------
     def update_loop():
@@ -1467,8 +1739,9 @@ def run():
                 state["next_serial_retry"] = now_ts + config.get("serial_retry_seconds", 5)
                 serial_status_text.set("Serial: disconnected (retrying...)")
             else:
-                serial_status_text.set(f"Serial: connected on {config.get('serial_port')}")
-                state["serial_needs_resync"] = True
+                serial_status_text.set(f"Serial: connected on {state['ser'].port}")
+                state.update(serial_needs_resync=True, next_heartbeat=0.0,
+                             hb_pending=False, hb_buffer="")
 
         # Heartbeat
         if state["ser"] is not None and config.get("heartbeat_enabled", True):
@@ -1524,12 +1797,15 @@ def run():
                     state["ser"] = None
                     state["hb_pending"] = False
                     state["next_serial_retry"] = now_ts + config.get("serial_retry_seconds", 5)
+                    serial_status_text.set("Serial: disconnected (retrying...)")
 
         # Calendar refresh
         if now_ts >= state["next_status_refresh"]:
             if in_working_hours(now_dt, config):
                 cal_status, next_meeting, current_meeting = get_calendar_info(config)
+                calendar_connection_text.set("Outlook: calendar unavailable" if cal_status == "unknown" else "Outlook: calendar connected")
             else:
+                calendar_connection_text.set("Outlook: paused outside working hours")
                 cal_status = config.get("out_of_hours_status", "oof")
                 next_meeting = None
                 current_meeting = None
@@ -1590,7 +1866,10 @@ def run():
         desired = (int(round(r * factor)), int(round(g * factor)), int(round(b * factor)))
 
         # Fade transitions
-        fade_ms = max(0, int(fade_ms_var.get()))
+        try:
+            fade_ms = max(0, int(fade_ms_var.get()))
+        except (ValueError, tk.TclError):
+            fade_ms = max(0, int(config.get("fade_ms", 300)))
         if desired != state["fade_target"]:
             state["fade_start"] = state["last_color"]
             state["fade_target"] = desired
@@ -1615,14 +1894,22 @@ def run():
         nm = as_meeting(state.get("next_meeting")); cm = as_meeting(state.get("current_meeting"))
         mapping = {
             "busy": "BUSY",
-            "upcoming_busy": "UPCOMING",
-            "free": "FREE",
+            "upcoming_busy": "UPCOMING BUSY",
+            "free": "AVAILABLE",
             "oof": "OUT OF OFFICE",
             "unknown": "UNKNOWN",
             "manual": "MANUAL",
         }
         status_big_text.set(mapping.get(state["current_status"], "UNKNOWN"))
-        big_label.config(fg=rgb_to_hex(get_status_color_from_config(state["current_status"], config)))
+        status_rgb = get_status_color_from_config(state["current_status"], config)
+        label_rgb = status_rgb if max(status_rgb) >= 70 else (90, 90, 90)
+        big_label.config(fg=rgb_to_hex(label_rgb))
+        next_hint = f" | Next: {nm['start']:%H:%M}" if nm else ""
+        tray.update(state["current_status"], status_rgb, f"Busy Light: {status_big_text.get()}{next_hint}")
+        if nm is not None:
+            next_meeting_text.set(f"Next: {nm['start']:%Y-%m-%d %H:%M}  {nm['subject']}  {nm['location']}")
+        else:
+            next_meeting_text.set("Next: none")
 
         if cm is not None and state.get("calendar_status") == "busy":
             subj = cm["subject"] or "(no subject)"
@@ -1688,24 +1975,51 @@ def run():
 
         root.after(max(20, int(config.get("gui_tick_ms", 100))), update_loop)
 
-    # On-close: persist visual settings + colors
-    def on_close():
+    # Closing to the tray keeps calendar polling and heartbeat running.
+    def exit_application():
+        nonlocal closing
+        if closing:
+            return
+        closing = True
         try:
-            b = int(brightness_display_var.get())
+            try:
+                config["brightness_percent"] = max(0, min(100, int(brightness_display_var.get())))
+                config["fade_ms"] = max(0, int(fade_ms_var.get()))
+            except (ValueError, tk.TclError):
+                pass
+            config["colors"] = {key: list(clamp_rgb(color_state[key])) for key in DEFAULT_COLORS}
+            if config.get("remember_window_geometry") and root.state() == "normal":
+                config["window_geometry"] = root.geometry()
+            save_config(config)
+            ser = state.get("ser")
+            if ser is not None:
+                try:
+                    send_color(ser, 0, 0, 0, config)
+                except Exception:
+                    LOGGER.exception("Could not turn LED off on exit")
+                finally:
+                    ser.close()
         except Exception:
-            b = int(config.get("brightness_percent", 100))
-        config["brightness_percent"] = max(0, min(100, b))
-        config["fade_ms"] = max(0, int(fade_ms_var.get()))
-        cfg_colors = {}
-        for key in DEFAULT_COLORS:
-            cfg_colors[key] = list(clamp_rgb(color_state[key]))
-        config["colors"] = cfg_colors
-        save_config(config)
-        root.destroy()
+            LOGGER.exception("Error during shutdown")
+        finally:
+            tray.stop()
+            root.destroy()
 
+    def on_close():
+        if config.get("close_to_tray", True) and tray.ready.is_set():
+            if config.get("remember_window_geometry") and root.state() == "normal":
+                config["window_geometry"] = root.geometry()
+                save_config(config)
+            hide_window()
+        else:
+            exit_application()
+
+    ttk.Button(btn_frame, text="Exit application", command=exit_application).pack(side="right", padx=5)
     root.protocol("WM_DELETE_WINDOW", on_close)
-    root.after(config.get("gui_tick_ms", 100), update_loop)
+    root.after(100, process_tray_actions)
+    root.after(max(20, int(config.get("gui_tick_ms", 100))), update_loop)
     root.mainloop()
+
 
 if __name__ == "__main__":
     run()
