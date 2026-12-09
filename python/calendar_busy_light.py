@@ -28,7 +28,7 @@ import serial  # pip install pyserial
 # -----------------------------------------------------------------------------
 # App / config paths
 # -----------------------------------------------------------------------------
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 APP_NAME = "CalendarBusyLight"
 CONFIG_BASENAME = "calendar_busy_light_config.json"
 
@@ -642,17 +642,12 @@ def _subject_ignored(subject: str, tokens: list[str]) -> bool:
     return False
 
 def get_calendar_info(config: dict) -> tuple[str, Optional[Meeting], Optional[Meeting]]:
-    """
-    Return (overall_status, next_meeting, current_meeting)
-    overall_status in {"busy","free","oof","upcoming_busy","unknown"}
-    next_meeting: {"start","subject","busy_status","location"} or None
-    current_meeting: {"start","end","subject","busy_status","location"} or None
-    """
+    """Return (overall_status, next_meeting, current_meeting) from one calendar query."""
     past_grace = int(config.get("past_grace_minutes", 1))
     upcoming_minutes = int(config.get("upcoming_busy_minutes", 5))
     verbose = bool(config.get("verbose_calendar", False))
     show_summary = bool(config.get("show_status_summary", True))
-    LOOKAHEAD_HOURS = 12
+    lookahead_hours = 12
     ignore_tokens = _build_ignore_tokens(config)
 
     try:
@@ -666,79 +661,93 @@ def get_calendar_info(config: dict) -> tuple[str, Optional[Meeting], Optional[Me
         ns = outlook.GetNamespace("MAPI")
         calendar = ns.GetDefaultFolder(9)  # Calendar
 
+        now = datetime.now().replace(tzinfo=None)
+        upcoming_end = now + timedelta(minutes=upcoming_minutes)
+        search_end = now + timedelta(hours=lookahead_hours)
+
+        # Query whole local days, then perform exact time comparisons in Python.
+        # Include appointments that began before the window but overlap it.
+        begin = (now - timedelta(minutes=past_grace)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        end = max(upcoming_end, search_end).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        ) + timedelta(days=1)
+
+        begin_str = format_outlook_date(begin)
+        end_str = format_outlook_date(end)
+        query = f"[Start] < '{end_str}' AND [End] > '{begin_str}'"
+
+        # Outlook requires sorting before enabling recurring appointments.
         items = calendar.Items
         items.Sort("[Start]")
         items.IncludeRecurrences = True
+        appointments = items.Restrict(query)
 
-        now = datetime.now()
-        now_naive = now.replace(tzinfo=None)
-        begin = now_naive - timedelta(minutes=past_grace)
-        end = now_naive + timedelta(minutes=upcoming_minutes)
-        begin_str = format_outlook_date(begin)
-        end_str = format_outlook_date(end)
-
-        restricted_items = items.Restrict(
-            f"[Start] <= '{end_str}' AND [End] >= '{begin_str}'"
-        )
-
-        currently_busy = False
+        current_meeting: Optional[Meeting] = None
+        next_meeting: Optional[Meeting] = None
         have_oof_now = False
         upcoming_busy = False
-        current_meeting: Optional[Meeting] = None
 
         if verbose:
             print("\n--- Calendar window ---")
-            print(f"Now:   {now_naive}")
+            print(f"Now:   {now}")
             print(f"Range: {begin} -> {end}")
+            print(f"Filter: {query}")
+            print(f"Upcoming busy until: {upcoming_end}")
             print("Appointments in range:")
 
-        for appt in restricted_items:
+        for appt in appointments:
             try:
-                start = appt.Start
-                end_t = appt.End
-                subject = appt.Subject
-                busy_status = getattr(appt, "BusyStatus", 0)
-                location = getattr(appt, "Location", "")
+                # Outlook Start and End represent local calendar wall times.
+                start = appt.Start.replace(tzinfo=None)
+                end_t = appt.End.replace(tzinfo=None)
+                subject = appt.Subject or ""
+                busy_status = to_busy_status(int(appt.BusyStatus))
+                location = getattr(appt, "Location", "") or ""
 
                 if _subject_ignored(subject, ignore_tokens):
                     if verbose:
                         print(f"  [IGNORED] {subject}")
                     continue
 
-                start_naive = start.replace(tzinfo=None) if hasattr(start, "tzinfo") else start
-                end_naive = end_t.replace(tzinfo=None) if hasattr(end_t, "tzinfo") else end_t
-
-                overlaps_now = (start_naive <= now_naive <= end_naive)
-                starts_soon = now_naive < start_naive <= now_naive + timedelta(minutes=upcoming_minutes)
-
+                overlaps_now = start <= now < end_t
+                starts_soon = now < start <= upcoming_end
+                is_busy = busy_status in (BusyStatus.TENTATIVE, BusyStatus.BUSY)
                 tag = ""
-                if overlaps_now and busy_status in (BusyStatus.TENTATIVE, BusyStatus.BUSY):
-                    currently_busy = True
-                    tag = "[NOW BUSY]"
-                    candidate: Meeting = {
-                        "start": start_naive,
-                        "end": end_naive,
-                        "subject": subject or "",
-                        "busy_status": busy_status,
-                        "location": location or "",
-                    }
-                    current_meeting = pick_earliest(current_meeting, candidate)
 
+                candidate: Meeting = {
+                    "start": start,
+                    "end": end_t,
+                    "subject": subject,
+                    "busy_status": busy_status,
+                    "location": location,
+                }
+
+                if overlaps_now and is_busy:
+                    current_meeting = pick_earliest(current_meeting, candidate)
+                    tag = "[NOW BUSY]"
                 elif overlaps_now and busy_status == BusyStatus.OOF:
                     have_oof_now = True
                     tag = "[NOW OOF]"
-
-                elif starts_soon and busy_status in (BusyStatus.TENTATIVE, BusyStatus.BUSY):
+                elif starts_soon and is_busy:
                     upcoming_busy = True
                     tag = "[UPCOMING BUSY]"
 
+                if is_busy and now < start <= search_end:
+                    next_meeting = pick_earliest(next_meeting, candidate)
+
                 if verbose:
-                    print(f"  {start_naive} -> {end_naive}  {subject}  {tag}")
+                    print(
+                        f"  {start} -> {end_t}  {subject}  "
+                        f"BusyStatus={busy_status.name} ({int(busy_status)})  {tag}"
+                    )
 
             except Exception as appt_err:
                 print("  Error reading appointment:", appt_err)
 
-        if currently_busy:
+        # Preserve the existing status priority.
+        if current_meeting is not None:
             overall = "busy"
         elif have_oof_now:
             overall = "oof"
@@ -746,56 +755,6 @@ def get_calendar_info(config: dict) -> tuple[str, Optional[Meeting], Optional[Me
             overall = "upcoming_busy"
         else:
             overall = "free"
-
-        # Next meeting (Busy/Tentative) ahead
-        items2 = calendar.Items
-        items2.IncludeRecurrences = True
-        items2.Sort("[Start]")
-
-        search_end = now_naive + timedelta(hours=LOOKAHEAD_HOURS)
-        now_str = format_outlook_date(now_naive)
-        search_end_str = format_outlook_date(search_end)
-        future_items = items2.Restrict(
-            f"[Start] >= '{now_str}' AND [Start] <= '{search_end_str}'"
-        )
-
-        next_meeting: Optional[Meeting] = None
-        for appt in future_items:
-            try:
-                start = appt.Start
-                end_t = appt.End
-                subject = appt.Subject
-                busy_status = getattr(appt, "BusyStatus", 0)
-                location = getattr(appt, "Location", "")
-
-                if _subject_ignored(subject, ignore_tokens):
-                    continue
-
-                start_naive = start.replace(tzinfo=None) if hasattr(start, "tzinfo") else start
-                end_naive   = end_t.replace(tzinfo=None) if hasattr(end_t, "tzinfo") else end_t
-                if busy_status not in (BusyStatus.TENTATIVE, BusyStatus.BUSY):
-                    continue
-                if start_naive < now_naive:
-                    continue
-                if next_meeting is None:
-                    next_meeting = {
-                        "start": start_naive,
-                        "end": end_naive,
-                        "subject": subject or "",
-                        "busy_status": busy_status,
-                        "location": location or "",
-                    }
-                else:
-                    if start_naive < next_meeting["start"]:  # safe: not None here
-                        next_meeting = {
-                            "start": start_naive,
-                            "end": end_naive,
-                            "subject": subject or "",
-                            "busy_status": busy_status,
-                            "location": location or "",
-                        }
-            except Exception:
-                continue
 
         if show_summary:
             print(
